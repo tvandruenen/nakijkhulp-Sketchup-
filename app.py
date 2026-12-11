@@ -68,6 +68,7 @@ module BatchSTLExport
   KNOWN_SCALE_FIGURES = %w[
     heather sumele henrik niraj ty josh stacey lisanne sophie
     derrick sang susan laura chris bryce nancy steve
+    gwen mark matteo miro rachel elena
   ].freeze
 
   def self.remove_scale_figure(model)
@@ -75,10 +76,12 @@ module BatchSTLExport
     model.entities.each do |ent|
       next unless ent.is_a?(Sketchup::ComponentInstance) || ent.is_a?(Sketchup::Group)
       defn = ent.definition
-      name_match = KNOWN_SCALE_FIGURES.any? do |n|
-        defn.name.downcase.include?(n) || ent.name.downcase.include?(n)
-      end
-      face_me = ent.is_a?(Sketchup::ComponentInstance) && defn.behavior.always_face_to_camera?
+      dname = (defn.name || "").downcase
+      ename = (ent.name || "").downcase
+      name_match = KNOWN_SCALE_FIGURES.any? { |n| dname.include?(n) || ename.include?(n) }
+      face_me = ent.is_a?(Sketchup::ComponentInstance) &&
+                defn.behavior.respond_to?(:always_face_camera?) &&
+                defn.behavior.always_face_camera?
       to_delete << ent if name_match || face_me
     end
     model.entities.erase_entities(to_delete) unless to_delete.empty?
@@ -166,6 +169,7 @@ class ComparisonResult:
     stu_mesh_aligned: Optional[trimesh.Trimesh] = None
     stu_mesh_mirrored_aligned: Optional[trimesh.Trimesh] = None
     outlier_points: Optional[np.ndarray] = None
+    open_edge_segments: Optional[np.ndarray] = None
     removed_figure_note: str = ""
 
 
@@ -247,17 +251,19 @@ def _load_skp_via_openskp(skp_bytes: bytes, filename: str) -> Optional[trimesh.T
                 if parsed is not None:
                     skp_obj = parsed
 
+            # Voorkeur: GLB-export met expliciete metereenheid -> nauwkeurige schaal naar mm
             if openskp_glb is not None:
                 try:
                     openskp_glb.export(skp_obj, str(out_glb), units="m")
                     if out_glb.exists() and out_glb.stat().st_size > 0:
                         loaded = trimesh.load(str(out_glb), file_type="glb", process=False)
                         mesh = _scene_to_mesh(loaded)
-                        mesh.apply_scale(1000.0)
+                        mesh.apply_scale(1000.0)  # meter -> millimeter
                         return mesh
                 except Exception:
                     pass
 
+            # Fallback: directe STL-export (SketchUp slaat intern op in inches -> * 25.4 naar mm)
             if openskp_stl is not None:
                 scene = skp_obj.build_scene()
                 openskp_stl.export(scene, str(out_stl), binary=True)
@@ -301,6 +307,7 @@ def load_3d_mesh(file_bytes: bytes, filename: str, unit_scale_to_mm: float = 1.0
             f"Bestandstype '.{ext}' wordt niet ondersteund. Upload een .skp, .stl of .obj bestand."
         )
 
+    # Verwijder eventuele NaN/Inf-coördinaten en voeg samenvallende STL-hoekpunten samen
     if not np.all(np.isfinite(mesh.vertices)):
         raise ValueError(f"'{filename}' bevat ongeldige coördinaten (NaN/Inf).")
 
@@ -341,6 +348,7 @@ def remove_sketchup_scale_figure(mesh: trimesh.Trimesh) -> Tuple[trimesh.Trimesh
         bmin = pts.min(axis=0)
         bmax = pts.max(axis=0)
         ext = bmax - bmin
+        sorted_ext = np.sort(ext)
         comp_info.append(
             {
                 "cid": cid,
@@ -348,21 +356,26 @@ def remove_sketchup_scale_figure(mesh: trimesh.Trimesh) -> Tuple[trimesh.Trimesh
                 "bmin": bmin,
                 "bmax": bmax,
                 "ext": ext,
-                "min_ext": float(np.min(ext)),
-                "max_ext": float(np.max(ext)),
+                "min_ext": float(sorted_ext[0]),
+                "mid_ext": float(sorted_ext[1]),
+                "max_ext": float(sorted_ext[2]),
             }
         )
 
     flagged_cids = set()
 
+    # 1. Enkelvoudig plat/dun schaalfiguur (menselijke hoogte ca. 1300-2300 mm, smal < 1100 mm)
+    # Zodat grote platen/wanden tot 10.000 x 10.000 mm nooit onterecht worden verwijderd
     for c in comp_info:
-        if c["max_ext"] > 1150.0 and c["min_ext"] < 100.0:
+        if 1300.0 <= c["max_ext"] <= 2300.0 and c["mid_ext"] <= 1100.0 and c["min_ext"] < 100.0:
             flagged_cids.add(c["cid"])
 
-    flat_comps = [c for c in comp_info if c["min_ext"] < 25.0]
+    # 2. Meervoudige 2D-onderdelen (bijv. losse schoenen, kleding, hoofd, haar)
+    # die samen een dunne verticale menselijke uitsnede vormen
+    flat_comps = [c for c in comp_info if c["min_ext"] < 25.0 and c["max_ext"] <= 2300.0]
     if len(flat_comps) >= 2:
         visited = set()
-        for c_start in flat_comps:
+        for i, c_start in enumerate(flat_comps):
             if c_start["cid"] in visited:
                 continue
             cluster = [c_start]
@@ -375,14 +388,17 @@ def remove_sketchup_scale_figure(mesh: trimesh.Trimesh) -> Tuple[trimesh.Trimesh
                 for cand in flat_comps:
                     if cand["cid"] in visited:
                         continue
+                    # Binnen 150 mm van het cluster in 3D
                     gap = np.maximum(0.0, np.maximum(c_bmin - cand["bmax"], cand["bmin"] - c_bmax))
                     if np.linalg.norm(gap) < 150.0:
                         cluster.append(cand)
                         visited.add(cand["cid"])
                         changed = True
 
-            comb_ext = np.max([x["bmax"] for x in cluster], axis=0) - np.min([x["bmin"] for x in cluster], axis=0)
-            if float(np.max(comb_ext)) > 1150.0 and float(np.min(comb_ext)) < 85.0:
+            comb_ext = np.sort(
+                np.max([x["bmax"] for x in cluster], axis=0) - np.min([x["bmin"] for x in cluster], axis=0)
+            )
+            if 1300.0 <= float(comb_ext[2]) <= 2300.0 and float(comb_ext[1]) <= 1100.0 and float(comb_ext[0]) < 85.0:
                 for x in cluster:
                     flagged_cids.add(x["cid"])
 
@@ -423,6 +439,7 @@ def sample_surface_points(mesh: trimesh.Trimesh, count: int, seed: int = 42) -> 
     face_indices = rng.choice(len(mesh.faces), size=count, p=probs)
     triangles = mesh.triangles[face_indices]
 
+    # Uniforme barycentrische sampling binnen driehoeken
     r1 = np.sqrt(rng.random((count, 1)))
     r2 = rng.random((count, 1))
     u = 1.0 - r1
@@ -465,6 +482,7 @@ def _generate_candidate_rotations(
     evecs_stu: np.ndarray,
     mirror: bool = False,
 ) -> List[np.ndarray]:
+    # 4 basiscombinaties met det = +1
     sign_combos = [
         np.diag([1.0, 1.0, 1.0]),
         np.diag([1.0, -1.0, -1.0]),
@@ -472,6 +490,7 @@ def _generate_candidate_rotations(
         np.diag([-1.0, -1.0, 1.0]),
     ]
 
+    # Extra 90-graden rotaties toevoegen bij (bijna) gelijke eigenwaarden (bijv. vierkante blokken/cilinders)
     extra_rots = [np.eye(3)]
     ratio_01 = evals_ref[0] / max(evals_ref[1], 1e-9)
     ratio_12 = evals_ref[1] / max(evals_ref[2], 1e-9)
@@ -482,6 +501,7 @@ def _generate_candidate_rotations(
         extra_rots.append(_rotation_matrix_axis(0, math.pi / 2.0))
         extra_rots.append(_rotation_matrix_axis(0, -math.pi / 2.0))
     if ratio_01 < 1.35 and ratio_12 < 1.35:
+        # Bijv. kubus-achtige symmetrie: ook Y-rotaties testen
         extra_rots.append(_rotation_matrix_axis(1, math.pi / 2.0))
         extra_rots.append(_rotation_matrix_axis(1, -math.pi / 2.0))
 
@@ -492,6 +512,7 @@ def _generate_candidate_rotations(
         R_base = evecs_ref @ S @ mirror_mat @ evecs_stu.T
         for R_extra in extra_rots:
             R = evecs_ref @ R_extra @ evecs_ref.T @ R_base
+            # Uniek houden
             if not any(np.allclose(R, existing, atol=1e-3) for existing in candidates):
                 candidates.append(R)
     return candidates
@@ -518,6 +539,7 @@ def _run_trimmed_icp(
     prev_err = float("inf")
     for _ in range(max_iters):
         dists, indices = tree_ref.query(current, workers=-1)
+        # Trimmed ICP: negeer uitschieters (bijv. losse hulplijnen) tijdens uitlijning
         k = max(20, int(len(dists) * trim_ratio))
         keep_idx = np.argpartition(dists, k - 1)[:k]
         src = current[keep_idx]
@@ -590,6 +612,7 @@ def align_student_to_reference(
     R_prop, t_prop, err_prop = _find_best_alignment(mirror_mode=False)
     R_mirr, t_mirr, err_mirr = _find_best_alignment(mirror_mode=True)
 
+    # Alleen als spiegelbeeld significant beter past dan enige echte rotatie is het model gespiegeld
     is_mirrored = (err_mirr < err_prop * 0.70) and ((err_prop - err_mirr) > max(1.0, tolerance_mm * 0.5))
 
     T_prop = np.eye(4)
@@ -603,7 +626,7 @@ def align_student_to_reference(
     T_mirr[:3, 3] = t_mirr
     stu_mirr_aligned = stu_centered.copy()
     stu_mirr_aligned.apply_transform(T_mirr)
-    stu_mirr_aligned.invert()
+    stu_mirr_aligned.invert()  # Normals corrigeren na spiegeling
 
     return stu_aligned, stu_mirr_aligned, is_mirrored, err_prop, err_mirr
 
@@ -617,6 +640,7 @@ def extract_mesh_stats(mesh: trimesh.Trimesh) -> MeshStats:
     n_faces = len(mesh.faces)
     n_verts = len(mesh.vertices)
 
+    # Verbonden componenten via face_adjacency (snel en betrouwbaar)
     if n_faces > 0 and len(mesh.face_adjacency) > 0:
         adj = mesh.face_adjacency
         graph = csr_matrix(
@@ -627,6 +651,7 @@ def extract_mesh_stats(mesh: trimesh.Trimesh) -> MeshStats:
     else:
         n_components = 1 if n_faces > 0 else 0
 
+    # Open randen tellen (randen die maar aan 1 driehoek grenzen)
     edges_sorted = np.sort(mesh.edges, axis=1)
     _, edge_counts = np.unique(edges_sorted, axis=0, return_counts=True)
     open_edges_count = int(np.sum(edge_counts == 1))
@@ -644,6 +669,21 @@ def extract_mesh_stats(mesh: trimesh.Trimesh) -> MeshStats:
         open_edges_count=open_edges_count,
         degenerate_faces_count=degenerate_faces_count,
     )
+
+
+def get_open_edge_segments(mesh: trimesh.Trimesh, max_edges: int = 2500) -> Optional[np.ndarray]:
+    """Geeft de 3D-lijnsegmenten (start- en eindpunt) van alle open randen / niet-gesloten vlakken terug."""
+    if len(mesh.faces) == 0 or len(mesh.edges) == 0:
+        return None
+    edges_sorted = np.sort(mesh.edges, axis=1)
+    unique_edges, edge_counts = np.unique(edges_sorted, axis=0, return_counts=True)
+    open_edges = unique_edges[edge_counts == 1]
+    if len(open_edges) == 0:
+        return None
+    if len(open_edges) > max_edges:
+        step = max(1, len(open_edges) // max_edges)
+        open_edges = open_edges[::step]
+    return mesh.vertices[open_edges]
 
 
 # ==============================================================================
@@ -665,6 +705,7 @@ def compare_meshes(
     filename: str,
     tolerance_mm: float,
     cesuur_pct: float,
+    open_penalty_pct: float = 15.0,
 ) -> ComparisonResult:
     try:
         stu_centroid = compute_surface_centroid(stu_mesh_raw)
@@ -676,6 +717,7 @@ def compare_meshes(
         )
         stu_stats = extract_mesh_stats(stu_aligned)
 
+        # Puntenwolken op het oppervlak vergelijken (5000 punten per model)
         pts_ref = sample_surface_points(ref_centered, count=5000, seed=11)
         pts_stu = sample_surface_points(stu_aligned, count=5000, seed=22)
 
@@ -694,15 +736,23 @@ def compare_meshes(
         within_r2s = float(np.mean(d_r2s <= tolerance_mm))
         within_tol_pct = 100.0 * 0.5 * (within_s2r + within_r2s)
 
+        # Afwijkende punten en open randen opslaan voor weergave in 3D-plot
         outliers = pts_stu[d_s2r > tolerance_mm]
         if len(outliers) > 1200:
             outliers = outliers[:: max(1, len(outliers) // 1200)]
+        open_edge_segments = get_open_edge_segments(stu_aligned)
 
+        has_open_faces = stu_stats.open_edges_count > 0
+
+        # Hoofdafmetingen (X, Y, Z na uitlijning)
         delta_ext = stu_stats.extents_mm - ref_stats.extents_mm
 
+        # Deelscores berekenen
+        # 1. Vormscore (50%)
         shape_decay = 100.0 * math.exp(-chamfer_mean / max(tolerance_mm * 2.0, 0.5))
         shape_score = 0.65 * within_tol_pct + 0.35 * shape_decay
 
+        # 2. Hoofdafmetingen (25%)
         dim_scores = []
         for idx in range(3):
             ref_d = max(ref_stats.extents_mm[idx], 5.0)
@@ -710,20 +760,24 @@ def compare_meshes(
             dim_scores.append(max(0.0, 100.0 - (excess / ref_d) * 180.0))
         dim_score = float(np.mean(dim_scores))
 
+        # 3. Oppervlakte & Volume (15%)
         area_diff_ratio = abs(stu_stats.area_mm2 - ref_stats.area_mm2) / max(ref_stats.area_mm2, 1.0)
         area_score = max(0.0, 100.0 - area_diff_ratio * 150.0)
         if ref_stats.volume_mm3 is not None and stu_stats.volume_mm3 is not None:
             vol_diff_ratio = abs(stu_stats.volume_mm3 - ref_stats.volume_mm3) / max(ref_stats.volume_mm3, 1.0)
             vol_score = max(0.0, 100.0 - vol_diff_ratio * 150.0)
             vol_area_score = 0.5 * area_score + 0.5 * vol_score
-        elif ref_stats.is_watertight and not stu_stats.is_watertight:
-            vol_area_score = 0.5 * area_score + 0.5 * 35.0
+        elif has_open_faces or (ref_stats.is_watertight and not stu_stats.is_watertight):
+            vol_area_score = 0.5 * area_score
         else:
             vol_area_score = area_score
 
+        # 4. Tekenkwaliteit (10%)
         quality_score = 100.0
-        if ref_stats.is_watertight and not stu_stats.is_watertight:
-            quality_score -= 35.0
+        if has_open_faces:
+            quality_score -= min(70.0, 45.0 + stu_stats.open_edges_count * 2.5)
+        elif ref_stats.is_watertight and not stu_stats.is_watertight:
+            quality_score -= 30.0
         if stu_stats.component_count > ref_stats.component_count:
             extra_comp = stu_stats.component_count - ref_stats.component_count
             quality_score -= min(35.0, extra_comp * 15.0)
@@ -743,39 +797,57 @@ def compare_meshes(
         if is_mirrored:
             match_pct = min(match_pct * 0.75, 75.0)
 
+        # Open vlakken: niet direct volledig afkeuren, maar duidelijk laten meewegen in het cijfer
+        if has_open_faces and open_penalty_pct > 0.0:
+            match_pct = max(0.0, match_pct - open_penalty_pct)
+
         match_pct = round(max(0.0, min(100.0, match_pct)), 1)
         grade = compute_grade(match_pct, cesuur_pct)
 
+        # Concrete feedback genereren in leerlinggericht Nederlands
         feedback: List[str] = []
+
+        if has_open_faces:
+            if open_penalty_pct > 0.0:
+                feedback.append(
+                    f"Vlakken niet gesloten (-{open_penalty_pct:.0f}% aftrek in score): Het model heeft "
+                    f"{stu_stats.open_edges_count} open randen / ontbrekende vlakken. "
+                    f"Alle vlakken moeten volledig gesloten zijn; open randen zijn paars aangegeven in het 3D-model."
+                )
+            else:
+                feedback.append(
+                    f"Let op — Vlakken niet gesloten: het model heeft {stu_stats.open_edges_count} open randen. "
+                    f"Deze zijn paars gemarkeerd in het 3D-model."
+                )
+        elif ref_stats.is_watertight and not stu_stats.is_watertight:
+            feedback.append(
+                "Let op: alle buitenranden sluiten wel aan, maar er zitten interne of dubbele vlakken in het model (geen zuivere solid)."
+            )
 
         if is_mirrored:
             feedback.append(
                 f"Let op: je tekening is gespiegeld ten opzichte van het origineel (gespiegeld zou de vorm op {err_mirr:.1f} mm gemiddeld wel aansluiten)."
             )
 
-        if within_tol_pct >= 92.0 and not stu_stats.is_watertight and ref_stats.is_watertight:
+        # Vorm controle
+        if within_tol_pct >= 95.0 and not is_mirrored and not has_open_faces:
             feedback.append(
-                f"De vorm klopt voor {within_tol_pct:.0f}%, maar het model is niet goed dichtgetekend "
-                f"(geen gesloten solid: {stu_stats.open_edges_count} open randen)."
+                f"De basisvorm komt heel goed overeen ({within_tol_pct:.0f}% van het oppervlak valt binnen {tolerance_mm:.1f} mm tolerantie)."
+            )
+        elif within_tol_pct >= 92.0 and has_open_faces:
+            feedback.append(
+                f"De vorm en buitenmaten kloppen grotendeels ({within_tol_pct:.0f}%), maar de open vlakken kosten wel punten in het cijfer."
+            )
+        elif within_tol_pct >= 75.0:
+            feedback.append(
+                f"De vorm klopt voor {within_tol_pct:.0f}%, met een gemiddelde maatafwijking van {chamfer_mean:.1f} mm (maximale afwijking {hausdorff_95:.1f} mm)."
             )
         else:
-            if within_tol_pct >= 95.0 and not is_mirrored:
-                feedback.append(
-                    f"De basisvorm komt heel goed overeen ({within_tol_pct:.0f}% van het oppervlak valt binnen {tolerance_mm:.1f} mm tolerantie)."
-                )
-            elif within_tol_pct >= 75.0:
-                feedback.append(
-                    f"De vorm klopt voor {within_tol_pct:.0f}%, met een gemiddelde maatafwijking van {chamfer_mean:.1f} mm (maximale afwijking {hausdorff_95:.1f} mm)."
-                )
-            else:
-                feedback.append(
-                    f"De vorm wijkt sterk af van het origineel: slechts {within_tol_pct:.0f}% valt binnen {tolerance_mm:.1f} mm (gemiddelde afwijking {chamfer_mean:.1f} mm)."
-                )
-            if ref_stats.is_watertight and not stu_stats.is_watertight:
-                feedback.append(
-                    f"Het model is geen gesloten vorm (geen watertight solid); er zijn {stu_stats.open_edges_count} open randen of gaten aanwezig."
-                )
+            feedback.append(
+                f"De vorm wijkt sterk af van het origineel: slechts {within_tol_pct:.0f}% valt binnen {tolerance_mm:.1f} mm (gemiddelde afwijking {chamfer_mean:.1f} mm)."
+            )
 
+        # Hoofdafmetingen per as
         as_namen = ["Lengte (X-as)", "Breedte (Y-as)", "Hoogte (Z-as)"]
         for idx, naam in enumerate(as_namen):
             diff = float(delta_ext[idx])
@@ -786,6 +858,7 @@ def compare_meshes(
                     f"({stu_stats.extents_mm[idx]:.1f} mm i.p.v. {ref_stats.extents_mm[idx]:.1f} mm)."
                 )
 
+        # Volume & Oppervlakte
         if ref_stats.volume_mm3 is not None and stu_stats.volume_mm3 is not None:
             vol_pct_diff = ((stu_stats.volume_mm3 - ref_stats.volume_mm3) / max(ref_stats.volume_mm3, 1.0)) * 100.0
             if abs(vol_pct_diff) > 5.0:
@@ -800,6 +873,7 @@ def compare_meshes(
             richting = "groter" if area_pct_diff > 0 else "kleiner"
             feedback.append(f"Het totale buitenoppervlak is {abs(area_pct_diff):.1f}% {richting} dan het origineel.")
 
+        # Tekenkwaliteit
         if stu_stats.component_count > ref_stats.component_count:
             extra = stu_stats.component_count - ref_stats.component_count
             feedback.append(
@@ -816,7 +890,7 @@ def compare_meshes(
             )
 
         if not feedback:
-            feedback.append("Uitstekend getekend! Alle maten en de vorm kloppen netjes.")
+            feedback.append("Uitstekend getekend! Alle vlakken zijn gesloten en alle maten en de vorm kloppen netjes.")
 
         return ComparisonResult(
             filename=filename,
@@ -838,6 +912,7 @@ def compare_meshes(
             stu_mesh_aligned=stu_aligned,
             stu_mesh_mirrored_aligned=stu_mirr_aligned,
             outlier_points=outliers,
+            open_edge_segments=open_edge_segments,
         )
     except Exception as exc:
         return ComparisonResult(
@@ -854,7 +929,9 @@ def build_3d_overlay_figure(
     ref_mesh: trimesh.Trimesh,
     stu_mesh: trimesh.Trimesh,
     outlier_points: Optional[np.ndarray],
+    open_edge_segments: Optional[np.ndarray],
     show_outliers: bool,
+    show_open_edges: bool,
     ref_opacity: float,
     stu_opacity: float,
 ) -> go.Figure:
@@ -911,6 +988,26 @@ def build_3d_overlay_figure(
             )
         )
 
+    if show_open_edges and open_edge_segments is not None and len(open_edge_segments) > 0:
+        xs: List[Optional[float]] = []
+        ys: List[Optional[float]] = []
+        zs: List[Optional[float]] = []
+        for p0, p1 in open_edge_segments:
+            xs.extend([float(p0[0]), float(p1[0]), None])
+            ys.extend([float(p0[1]), float(p1[1]), None])
+            zs.extend([float(p0[2]), float(p1[2]), None])
+        fig.add_trace(
+            go.Scatter3d(
+                x=xs,
+                y=ys,
+                z=zs,
+                mode="lines",
+                line=dict(color="#d946ef", width=7),
+                name=f"Open randen / niet-gesloten vlakken ({len(open_edge_segments)})",
+                showlegend=True,
+            )
+        )
+
     fig.update_layout(
         height=560,
         margin=dict(l=0, r=0, t=30, b=0),
@@ -942,7 +1039,7 @@ def build_export_dataframe(results: List[ComparisonResult]) -> pd.DataFrame:
                     "Vorm binnen tolerantie (%)": None,
                     "Gem. afwijking (mm)": None,
                     "Max. 95% afwijking (mm)": None,
-                    "Gesloten solid": None,
+                    "Vlakken gesloten": None,
                     "Gespiegeld": None,
                     "Delta Lengte X (mm)": None,
                     "Delta Breedte Y (mm)": None,
@@ -954,6 +1051,13 @@ def build_export_dataframe(results: List[ComparisonResult]) -> pd.DataFrame:
             )
             continue
 
+        if res.stu_stats.open_edges_count == 0 and res.stu_stats.is_watertight:
+            gesloten_label = "Ja"
+        elif res.stu_stats.open_edges_count > 0:
+            gesloten_label = f"Nee ({res.stu_stats.open_edges_count} open randen)"
+        else:
+            gesloten_label = "Buitenrand dicht (interne/dubbele vlakken)"
+
         rows.append(
             {
                 "Bestandsnaam": res.filename,
@@ -963,7 +1067,7 @@ def build_export_dataframe(results: List[ComparisonResult]) -> pd.DataFrame:
                 "Vorm binnen tolerantie (%)": res.within_tol_pct,
                 "Gem. afwijking (mm)": res.chamfer_mean_mm,
                 "Max. 95% afwijking (mm)": res.hausdorff_95_mm,
-                "Gesloten solid": "Ja" if res.stu_stats.is_watertight else f"Nee ({res.stu_stats.open_edges_count} open randen)",
+                "Vlakken gesloten": gesloten_label,
                 "Gespiegeld": "Ja" if res.is_mirrored else "Nee",
                 "Delta Lengte X (mm)": round(float(res.delta_extents_mm[0]), 1),
                 "Delta Breedte Y (mm)": round(float(res.delta_extents_mm[1]), 1),
@@ -1071,8 +1175,8 @@ def render_library_sidebar() -> Tuple[str, Optional[Path]]:
 def main() -> None:
     st.title("📐 SketchUp 2026 Nakijkhulp (3D-Vergelijker)")
     st.caption(
-        "Automatische controle van simpele 3D-basisvormen (tot 1000 × 1000 mm) — "
-        "onafhankelijk van positie, draaiing of spiegelbeelden."
+        "Automatische controle van simpele 3D-basisvormen (tot 10.000 × 10.000 mm) — "
+        "onafhankelijk van positie, draaiing of spiegelbeelden. Alle vlakken moeten volledig gesloten zijn."
     )
 
     with st.sidebar:
@@ -1082,7 +1186,7 @@ def main() -> None:
         tolerance_mm = st.slider(
             "Maattolerantie (mm)",
             min_value=0.5,
-            max_value=20.0,
+            max_value=100.0,
             value=2.0,
             step=0.5,
             help="Afwijkingen binnen deze grens (standaard 2,0 mm) worden als correct beoordeeld.",
@@ -1095,6 +1199,14 @@ def main() -> None:
             step=5,
             help="Welk match-percentage levert precies een 5,5 op?",
         )
+        open_penalty_pct = st.slider(
+            "Aftrek bij niet-gesloten vlakken (%)",
+            min_value=0,
+            max_value=40,
+            value=15,
+            step=5,
+            help="Extra puntenaftrek als het model open randen of ontbrekende vlakken heeft (telt mee in het cijfer zonder direct volledig af te keuren).",
+        )
         st.divider()
         st.subheader("📏 Eenheid bij inlezen")
         ref_unit = st.selectbox("Eenheid origineel bestand", list(UNIT_TO_MM.keys()), index=0)
@@ -1103,7 +1215,7 @@ def main() -> None:
         st.divider()
         st.subheader("🧹 SketchUp-opmaak")
         auto_remove_figure = st.checkbox(
-            "Verwijder automatisch SketchUp-poppetje (vrouw > 1150 mm)",
+            "Verwijder automatisch SketchUp-poppetje (2D-vrouw/persoon)",
             value=True,
             help="Herken en verwijder automatisch het standaard 2D-schaalpoppetje uit SketchUp-bestanden.",
         )
@@ -1113,6 +1225,7 @@ def main() -> None:
         ref_opacity = st.slider("Transparantie origineel (groen)", 0.1, 0.9, 0.35, 0.05)
         stu_opacity = st.slider("Transparantie leerling (rood)", 0.2, 1.0, 0.65, 0.05)
         show_outliers = st.checkbox("Markeer afwijkende punten (oranje)", value=True)
+        show_open_edges = st.checkbox("Markeer open vlakken / randen (paars)", value=True)
 
     tab_nakijken, tab_converter = st.tabs(
         ["📝 Nakijken & 3D-Controle", "🔄 SketchUp 2026 -> STL Converter (1-klik script)"]
@@ -1187,6 +1300,11 @@ def main() -> None:
         )
 
     with tab_nakijken:
+        st.info(
+            "📌 **Belangrijke regel:** Alle vlakken van een tekening moeten volledig **gesloten** zijn (0 open randen). "
+            "Open vlakken of gaten worden met **paarse lijnen** in het 3D-model aangegeven en leveren **puntenaftrek** op in het cijfer."
+        )
+
         col_up1, col_up2 = st.columns(2)
         ref_file = None
         with col_up1:
@@ -1226,6 +1344,7 @@ def main() -> None:
             ref_bytes = ref_file.getvalue()
             ref_name = ref_file.name
 
+        # Referentiemodel laden
         ref_figure_note = ""
         try:
             ref_raw = load_3d_mesh(ref_bytes, ref_name, UNIT_TO_MM[ref_unit])
@@ -1255,25 +1374,30 @@ def main() -> None:
             )
             c4.metric(
                 "Vlakken / Gesloten",
-                f"{ref_stats.faces_count} / {'Ja' if ref_stats.is_watertight else 'Nee'}",
+                f"{ref_stats.faces_count} / {'Ja' if ref_stats.open_edges_count == 0 else f'Nee ({ref_stats.open_edges_count} open)'}",
             )
-            if max(ref_stats.extents_mm) > 1050.0:
+            if max(ref_stats.extents_mm) > 10500.0:
                 st.warning(
-                    f"Let op: het referentiemodel is {max(ref_stats.extents_mm):.0f} mm groot (groter dan 1000 mm). "
+                    f"Let op: het referentiemodel is {max(ref_stats.extents_mm):.0f} mm groot (groter dan 10.000 mm). "
                     "Controleer eventueel de gekozen eenheid in de zijbalk."
+                )
+            if ref_stats.open_edges_count > 0:
+                st.warning(
+                    f"Let op: het referentiemodel zelf heeft {ref_stats.open_edges_count} open randen (niet volledig gesloten)."
                 )
 
         if not stu_files:
             st.info("Upload rechts één of meerdere leerlingbestanden om ze automatisch na te kijken.")
             return
 
+        # Batch-verwerking
         results: List[ComparisonResult] = []
         progress = st.progress(0, text="3D-modellen uitlijnen en vergelijken...")
         total = len(stu_files)
 
         for idx, stu_file in enumerate(stu_files):
             progress.progress(
-                idx / total,
+                (idx) / total,
                 text=f"Bezig met uitlijnen & vergelijken: {stu_file.name} ({idx + 1}/{total})...",
             )
             stu_bytes = stu_file.getvalue()
@@ -1289,6 +1413,7 @@ def main() -> None:
                     filename=stu_file.name,
                     tolerance_mm=tolerance_mm,
                     cesuur_pct=float(cesuur_pct),
+                    open_penalty_pct=float(open_penalty_pct),
                 )
                 res.removed_figure_note = stu_figure_note
             except ValueError as err:
@@ -1297,6 +1422,7 @@ def main() -> None:
 
         progress.empty()
 
+        # Overzichtstabel + Exportknoppen
         st.subheader("📊 Overzicht alle ingeleverde tekeningen")
         df_export = build_export_dataframe(results)
         st.dataframe(
@@ -1327,6 +1453,7 @@ def main() -> None:
 
         st.divider()
 
+        # Gedetailleerd rapport + 3D-weergave per leerling
         st.subheader("🔍 Detailrapport & Visuele 3D-Controle per leerling")
         keuze_namen = [
             f"{r.filename} — {r.match_pct:.1f}% (Cijfer {r.grade:.1f})" if r.success else f"{r.filename} — Fout"
@@ -1343,12 +1470,19 @@ def main() -> None:
         if sel.removed_figure_note:
             st.info(f"🧹 {sel.removed_figure_note}")
 
+        # KPI-kaarten
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Match-percentage", f"{sel.match_pct:.1f}%")
         m2.metric("Cijfervoorstel", f"{sel.grade:.1f}")
         m3.metric("Vorm binnen tolerantie", f"{sel.within_tol_pct:.1f}%")
         m4.metric("Gem. maatafwijking", f"{sel.chamfer_mean_mm:.2f} mm")
-        m5.metric("Gesloten solid", "Ja ✅" if sel.stu_stats.is_watertight else "Nee ⚠️")
+        if sel.stu_stats.open_edges_count == 0 and sel.stu_stats.is_watertight:
+            closed_kpi = "Ja ✅"
+        elif sel.stu_stats.open_edges_count > 0:
+            closed_kpi = f"Nee ⚠️ ({sel.stu_stats.open_edges_count} open)"
+        else:
+            closed_kpi = "Interne vlakken ⚠️"
+        m5.metric("Vlakken gesloten", closed_kpi)
 
         left_col, right_col = st.columns([1.05, 1.35])
 
@@ -1357,7 +1491,7 @@ def main() -> None:
             for regel in sel.feedback:
                 if "Uitstekend" in regel or "heel goed" in regel:
                     st.success(regel)
-                elif "gespiegeld" in regel or "sterk af" in regel or "geen gesloten" in regel or "niet goed dichtgetekend" in regel:
+                elif "gespiegeld" in regel or "sterk af" in regel or "open randen" in regel or "open vlakken" in regel:
                     st.warning(regel)
                 else:
                     st.info(regel)
@@ -1415,14 +1549,23 @@ def main() -> None:
                         "Eigenschap": "Losse delen / Open randen",
                         "Origineel": f"{sel.ref_stats.component_count} / {sel.ref_stats.open_edges_count}",
                         "Leerling": f"{sel.stu_stats.component_count} / {sel.stu_stats.open_edges_count}",
-                        "Verschil": "Moet 1 / 0 zijn" if sel.ref_stats.is_watertight else "-",
+                        "Verschil": (
+                            f"⚠️ {sel.stu_stats.open_edges_count} open (moet 0 zijn)"
+                            if sel.stu_stats.open_edges_count > 0
+                            else f"Gesloten ({sel.ref_stats.component_count} / 0)"
+                        ),
                     },
                 ]
             )
             st.dataframe(vergelijk_df, use_container_width=True, hide_index=True)
 
         with right_col:
-            st.markdown("#### 🧊 Interactieve 3D-Overlap (Groen = Origineel, Rood = Leerling)")
+            st.markdown("#### 🧊 Interactieve 3D-Overlap (Groen = Origineel, Rood = Leerling, Paars = Open randen)")
+            if sel.stu_stats.open_edges_count > 0:
+                st.warning(
+                    f"⚠️ Niet-gesloten vlakken gedetecteerd: {sel.stu_stats.open_edges_count} open randen. "
+                    "Deze zijn met **paarse lijnen** in het 3D-model aangegeven."
+                )
             toon_spiegel_overlay = False
             if sel.is_mirrored and sel.stu_mesh_mirrored_aligned is not None:
                 toon_spiegel_overlay = st.checkbox(
@@ -1435,11 +1578,18 @@ def main() -> None:
                 if (toon_spiegel_overlay and sel.stu_mesh_mirrored_aligned is not None)
                 else sel.stu_mesh_aligned
             )
+            weergave_open_edges = (
+                get_open_edge_segments(weergave_mesh)
+                if toon_spiegel_overlay
+                else sel.open_edge_segments
+            )
             fig = build_3d_overlay_figure(
                 ref_mesh=ref_centered,
                 stu_mesh=weergave_mesh,
                 outlier_points=None if toon_spiegel_overlay else sel.outlier_points,
+                open_edge_segments=weergave_open_edges,
                 show_outliers=show_outliers,
+                show_open_edges=show_open_edges,
                 ref_opacity=ref_opacity,
                 stu_opacity=stu_opacity,
             )
